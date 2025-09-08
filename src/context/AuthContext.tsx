@@ -1,15 +1,14 @@
 import { createContext, useContext, useState } from 'react';
 import type { ReactNode } from 'react';
-import { findUserByEmailAndPassword, type TestUser } from '../testData';
-
-
-type User = Omit<TestUser,'password'>
+import { login as apiLogin, logout as apiLogout } from '../services/api';
+import type { Employee, LoginCredentials } from '../types';
 
 type AuthContextType = {
-  user: User | null;
-  setUser: (u: User | null) => void;
-  login:(email:string,password:string)=>Boolean;
-  logout:()=>void;
+  user: Employee | null;
+  login: (credentials: LoginCredentials) => Promise<void>;
+  logout: () => void;
+  updateUser: (updatedUser: Employee) => void;
+  needsPasswordChange: boolean;
 };
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -21,46 +20,75 @@ export const useAuth = () => {
 };
 
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
-  // Initialize user from localStorage if available
-  const [user, setUser] = useState<User | null>(() => {
+  const [user, setUser] = useState<Employee | null>(() => {
     const saved = sessionStorage.getItem('currentUser');
     if (saved) {
       try {
-        return JSON.parse(saved);
+        const sessionData = JSON.parse(saved);
+        return sessionData.user || null;
       } catch {
+        sessionStorage.removeItem('currentUser');
         return null;
       }
     }
     return null;
   });
 
-  const login = (email:string,password:string)=>{
-    if (user) {
-      console.log('AuthContext - Login attempt failed: User already logged in');
-      return false;
-    }
+  // Check if user needs to change password
+  const needsPasswordChange = user?.isInitialPassword === true;
 
-    console.log('AuthContext - Login attempt:', { email, password });
-    const found = findUserByEmailAndPassword(email,password);
-    console.log('AuthContext - User found:', found);
-    if(!found) {
-      console.log('AuthContext - Login failed: User not found');
-      return false;
+  const login = async (credentials: LoginCredentials) => {
+    try {
+      const response = await apiLogin(credentials);
+      
+      if (response.data.success && response.data.data) {
+        const sessionData = {
+          user: response.data.data.user,
+          token: response.data.data.token
+        };
+        
+        // Ensure user role is present and is 'admin' or 'employee'
+        if (!sessionData.user.role || (sessionData.user.role !== 'admin' && sessionData.user.role !== 'employee')) {
+          throw new Error('Invalid user role. Access denied.');
+        }
+        
+        sessionStorage.setItem('currentUser', JSON.stringify(sessionData));
+        setUser(response.data.data.user);
+        
+        // Also try to extract token from Set-Cookie header if present
+        const setCookieHeader = response.headers['set-cookie'];
+        if (setCookieHeader) {
+          // Backend also set cookie
+        }
+      } else {
+        throw new Error(response.data.message || 'Login failed');
+      }
+    } catch (error: any) {
+      // Clear any invalid session data
+      sessionStorage.removeItem('currentUser');
+      setUser(null);
+      throw error;
     }
-    const { password: _password, ...publicUser } = found;
-    console.log('AuthContext - Setting user:', publicUser);
-    setUser(publicUser);
-    sessionStorage.setItem('currentUser', JSON.stringify(publicUser));
-    console.log('AuthContext - Login successful');
-    return true;
-  }
-  
+  };
+
   const logout = () => {
+    apiLogout();
     setUser(null);
     sessionStorage.removeItem('currentUser');
-  }
+  };
+
+  const updateUser = (updatedUser: Employee) => {
+    setUser(updatedUser);
+    // Also update sessionStorage
+    const sessionData = JSON.parse(sessionStorage.getItem('currentUser') || '{}');
+    if (sessionData) {
+      sessionData.user = updatedUser;
+      sessionStorage.setItem('currentUser', JSON.stringify(sessionData));
+    }
+  };
+
   return (
-    <AuthContext.Provider value={{ user, setUser,login,logout }}>
+    <AuthContext.Provider value={{ user, login, logout, updateUser, needsPasswordChange }}>
       {children}
     </AuthContext.Provider>
   );
